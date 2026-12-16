@@ -1,0 +1,10 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { assertPendingAttemptScope } from '../src/lib/pendingAttemptGuard.mjs';
+const saved=(userId='user-a',outletId='outlet-a')=>JSON.stringify({version:1,userId,outletId});
+test('allows a new attempt when browser storage is empty',()=>{assert.doesNotThrow(()=>assertPendingAttemptScope(null,'user-a','outlet-a'));});
+test('allows updating an attempt for the same account and outlet',()=>{assert.doesNotThrow(()=>assertPendingAttemptScope(saved(),'user-a','outlet-a'));});
+test('blocks overwriting an unresolved attempt from another account',()=>{assert.throws(()=>assertPendingAttemptScope(saved('user-a'),'user-b','outlet-a'),/akun atau outlet lain/);});
+test('blocks overwriting an unresolved attempt from another outlet',()=>{assert.throws(()=>assertPendingAttemptScope(saved('user-a','outlet-a'),'user-a','outlet-b'),/akun atau outlet lain/);});
+test('blocks malformed recovery data instead of silently replacing it',()=>{assert.throws(()=>assertPendingAttemptScope('{broken','user-a','outlet-a'),/rusak/);});
+test('blocks unknown recovery data schema',()=>{assert.throws(()=>assertPendingAttemptScope(JSON.stringify({version:9,userId:'user-a',outletId:'outlet-a'}),'user-a','outlet-a'),/tidak dikenali/);});

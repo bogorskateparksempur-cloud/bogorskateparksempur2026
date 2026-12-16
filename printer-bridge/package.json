@@ -1,0 +1,12 @@
+{
+  "name": "bcm-pos-printer-bridge",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "scripts": {
+    "start": "node server.mjs"
+  }
+}
