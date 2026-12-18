@@ -1,4 +1,12 @@
-# BCM POS — Integrated cashier client (v0.18.1)
+# BCM POS — Integrated cashier client (v0.18.2)
+
+### v0.18.2 — server-authoritative checkout, complete reads, Core-computed day summary
+
+- Requires BCM Core v0.7.23 (`bcm.pos` v1, **schema revision 26**; Core migrations 026, 027 and 028 applied). Older Core: the handshake fails closed.
+- The amount a terminal collects is always the server's `amount_due`. If a price changed in Core after the catalogue was loaded, no payment is recorded; the cashier sees the corrected total and confirms it with the customer.
+- The day summary is computed by Core (`get_pos_operational_sales_summary`), so a QRIS/transfer sale reconciled by the owner no longer raises a false "totals do not match" alert.
+- Catalogue, prices, stock and sale lines are read completely (count-verified pagination and the `variant_active_prices` view); a response capped by PostgREST can no longer silently drop products.
+- 70 integration tests run the real POS modules against the real Core schema on PostgreSQL (`npm run test:integration`; CI job on PostgreSQL 17). See `tests/integration/README.md` and `docs/CHANGELOG-v0.18.2.md`.
 
 ### v0.18.1 — shared operational reports and synchronization
 
@@ -21,15 +29,16 @@ Browser storage failures are handled explicitly. Pending transaction recovery fa
 
 A separately deployed cashier frontend that reads and writes operational facts through BCM Core; it is not a second accounting or inventory database. BCM Core remains the single source of truth for authentication, outlet permissions, product catalog, effective prices, sellable inventory, sale pricing, payments, stock ledger, 85:15 allocation and accounting journals.
 
-## Current integration target (verified against BCM Core v0.7.22 source)
+## Current integration target (verified against BCM Core v0.7.23 by integration tests)
 - Supabase Auth: email/password via `signInWithPassword`.
 - Client env: `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`.
 - Contract handshake: `get_pos_integration_contract()`.
-- Required contract: `bcm.pos`, contract v1, schema revision >=25.
-- Server release advertised by the migration: 0.7.14.
-- Reference reads: `outlets`, `brands`, `brand_contracts`, `products`, `product_variants`, `product_prices`, `sellable_inventory_balances`, `cashier_sessions`, `sales`.
+- Required contract: `bcm.pos`, contract v1, schema revision >=26 (and the Core must not require a newer client contract).
+- Server release advertised by the migration: 0.7.23.
+- Reference reads: `outlets`, `brands`, `brand_contracts`, `products`, `product_variants`, `variant_active_prices` (one current price per variant), `sellable_inventory_balances`, `cashier_sessions`, `sales`, `sale_lines`, `sale_payments`. Every list is read with count-verified pagination.
 - Session RPCs: `open_cashier_session`, `close_cashier_session`.
-- Checkout RPCs: `create_sale_draft_pos`, `record_sale_payment`, `finalize_paid_sale`.
+- Checkout RPCs: `create_sale_draft_pos`, `record_sale_payment`, `finalize_paid_sale`. The payment amount is the server's `amount_due` read back from the draft, never the screen total.
+- Day summary RPC: `get_pos_operational_sales_summary` (computed by Core).
 - Payment/reconciliation audit: non-cash payments are sent as pending. Current Core migration requires owner-controlled trusted verification before non-cash payments can be marked paid. Cash can be recorded as paid by the authenticated operator.
 - `finalize_paid_sale` remains the only route to authoritative stock consumption and journal posting.
 
@@ -45,6 +54,8 @@ Quality checks:
 npm test
 npm run typecheck
 npm run build
+# against a disposable PostgreSQL server and a BCM Core checkout (see tests/integration/README.md)
+BCM_TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres npm run test:integration
 ```
 
 ## Safety rules
@@ -62,7 +73,10 @@ npm run build
 - There is no gateway integration for QRIS/EDC/bank transfer in this app. Non-cash tenders are recorded as pending and require trusted central verification.
 - Returns/refunds and full hardware QA are not included yet.
 - Daily operational totals are permission-scoped by Core RLS. A cashier sees only rows permitted to that cashier; an owner/authorized manager can see the broader organization scope. Compare reports using equivalent permissions.
-- Realtime depends on the Supabase publication configuration; the 10-second polling fallback remains active while online. Database runtime, staging RLS, concurrency, production build, and actual Realtime publication behavior are not verified by this POS package.
+- Realtime depends on the Supabase publication configuration (Core does not publish any table to `supabase_realtime` yet, so the subscriptions are inert); the 10-second polling fallback is what keeps stock and sales fresh while online.
+- Integration tests exercise the real Core schema, RLS, RPCs and concurrency on PostgreSQL, but hosted Supabase staging, the real PostgREST `max_rows` setting, Realtime, a Netlify production build and cashier devices are not verified by this package.
+- A QRIS/transfer sale is final only after the owner reconciles it in BCM Management and it is finalized; until then it is not counted and its stock is not deducted.
+- Two terminals selling the last unit of a SKU can leave the second sale pending (a draft does not reserve stock). See Core `docs/RESIDUAL_RISKS_v0.7.23.md`.
 
 ## BCM Core source files inspected
 - `src/lib/posIntegration.ts`
@@ -162,4 +176,4 @@ BCM POS ditujukan untuk satu toko fisik dengan banyak Brand dan owner. POS hanya
 
 ## Dual-application consistency
 
-See `docs/DUAL-APP-DATA-CONSISTENCY.md`. BCM POS is a separate cashier application over the same BCM Core database as BCM Management System. It does not own accounting, authoritative inventory, or financial allocation. Daily POS operational summaries read the canonical Core sales/payment/line records and refresh from Core through Realtime where enabled plus polling fallback.
+See `docs/DUAL-APP-DATA-CONSISTENCY.md`. BCM POS is a separate cashier application over the same BCM Core database as BCM Management System. It does not own accounting, authoritative inventory, or financial allocation. The daily POS operational summary is computed by Core (`get_pos_operational_sales_summary`) from the canonical sales/payment/line records and refreshed by polling (Realtime where the publication enables it).
