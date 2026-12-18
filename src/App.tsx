@@ -1,18 +1,19 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { AlertTriangle, Barcode, Banknote, CheckCircle2, CircleUserRound, CreditCard, LogOut, Minus, Plus, Printer, RefreshCw, Search, ShoppingBag, Store, WifiOff, X } from 'lucide-react';
 import { supabase, isSupabaseConfigured } from './lib/supabase';
 import { createDraft, finalizeSale, handshake, recordPayment, rpc, type Tender } from './lib/bcmContract';
 import { assertPendingAttemptScope } from './lib/pendingAttemptGuard.mjs';
-import { resolveSingleStore } from './lib/singleStoreGuard.mjs';
 import { validatePaymentEvidence, normalizeProviderReference } from './lib/paymentEvidenceValidation.mjs';
 import { readLocalStorage, writeLocalStorage, removeLocalStorage } from './lib/safeLocalStorage.mjs';
 import type { Balance, CartLine, Outlet, Price, ProductVariant, Session } from './types';
-import { summarizeOperationalSales, jakartaDayRange, type OperationalSalesSummary } from './lib/operationalSalesSummary.mjs';
+import { EMPTY_OPERATIONAL_SUMMARY, type OperationalSalesSummary } from './lib/operationalSalesSummary.mjs';
+import { loadCatalog, loadOutletState } from './lib/coreReadModels.mjs';
+import { prepareSaleForPayment, takePayment } from './lib/checkoutFlow.mjs';
 
 const money=(n:number)=>new Intl.NumberFormat('id-ID',{style:'currency',currency:'IDR',maximumFractionDigits:0}).format(n);
-async function fetchAllRows<T>(query:any,pageSize=500):Promise<T[]>{const rows:T[]=[];for(let offset=0;;offset+=pageSize){const {data,error}=await query.range(offset,offset+pageSize-1);if(error)throw error;const page=(data||[]) as T[];rows.push(...page);if(page.length<pageSize)break;}return rows;}
 const escapeHtml=(value:string)=>value.replace(/[&<>\"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[char]||char));
-type SaleRow={id:string;transaction_number:string;status:string;payment_state:string;amount_due:number|string;created_at:string;paid_at?:string|null};
+const bcmApi={createDraft,recordPayment,finalizeSale};
+type SaleRow={id:string;transaction_number:string;status:string;payment_state:string;amount_due:number|string;created_at:string};
 type PersistedAttempt={version:1;userId:string;outletId:string;draftKey:string;clientTransactionId:string;paymentKey:string;saleId:string;transactionNumber:string;total:number;cart:CartLine[];receiptLines:ReceiptSnapshot['lines'];tender:Tender;cashReceived:string;providerReference:string;evidencePath:string};
 const PENDING_ATTEMPT_STORAGE_KEY='bcm-pos-pending-attempt-v1';
 type ReceiptSnapshot={saleId:string;transactionNumber:string;outletName:string;cashier:string;createdAt:string;lines:{name:string;variant:string;brand:string;quantity:number;unitPrice:number;lineTotal:number}[];total:number;tender:string;cashReceived:number;change:number;printCount:number};
@@ -41,7 +42,7 @@ export default function App(){
  const [paymentEvidence,setPaymentEvidence]=useState<File|null>(null);
  const [uploadedEvidencePath,setUploadedEvidencePath]=useState('');
  const [sales,setSales]=useState<SaleRow[]>([]);
- const [dailySummary,setDailySummary]=useState<OperationalSalesSummary>({transactionCount:0,grossSales:0,unitsSold:0,verifiedTenderTotal:0,paymentTotalsReconciled:true,paymentBreakdown:[]});
+ const [dailySummary,setDailySummary]=useState<OperationalSalesSummary>(EMPTY_OPERATIONAL_SUMMARY);
  const [lastSyncAt,setLastSyncAt]=useState<Date|null>(null);
  const [pendingSaleId,setPendingSaleId]=useState('');
  const [hasPendingAttempt,setHasPendingAttempt]=useState(false);
@@ -78,27 +79,11 @@ export default function App(){
    if(!quiet)setLoading(true);if(!quiet)setError('');
    try{
      const c=await handshake(supabase);setContract({schema_revision:c.schema_revision,server_release:c.server_release});
-     const [outletRes,brandRes,productRes,variantRes,priceRes,contractRes]=await Promise.all([
-       supabase.from('outlets').select('id,name,code,is_active').eq('is_active',true).order('name'),
-       supabase.from('brands').select('id,name,brand_code,is_active').eq('is_active',true),
-       supabase.from('products').select('id,product_name,category,brand_id,is_active').eq('is_active',true),
-       supabase.from('product_variants').select('id,sku,barcode,variant_name,product_id,brand_id,is_active').eq('is_active',true),
-       supabase.from('product_prices').select('variant_id,selling_price,effective_from,effective_until').order('effective_from',{ascending:false}),
-       supabase.from('brand_contracts').select('brand_id,status,starts_on,ends_on').eq('status','active')
-     ]);
-     for(const r of [outletRes,brandRes,productRes,variantRes,priceRes,contractRes])if(r.error)throw r.error;
-     const today=new Date().toLocaleDateString('en-CA',{timeZone:'Asia/Jakarta'});
-     const validBrands=new Set((contractRes.data||[]).filter((x:any)=>x.starts_on<=today&&(!x.ends_on||x.ends_on>=today)).map((x:any)=>x.brand_id));
-     const brands=new Map((brandRes.data||[]).map((b:any)=>[b.id,b.name]));
-     const products=new Map((productRes.data||[]).map((p:any)=>[p.id,p]));
-     const rows=(variantRes.data||[]).flatMap((v:any)=>{
-       const p=products.get(v.product_id);
-       if(!p||!validBrands.has(v.brand_id)||!brands.has(v.brand_id))return [];
-       return [{id:v.id,sku:v.sku,barcode:v.barcode,variant_name:v.variant_name,product_id:v.product_id,brand_id:v.brand_id,product_name:p.product_name,category:p.category,brand_name:brands.get(v.brand_id)} as ProductVariant];
-     });
-     const store=resolveSingleStore((outletRes.data||[]) as Outlet[]);
-     setOutlets([store]);setVariants(rows);setPrices((priceRes.data||[]) as Price[]);
-     setOutletId(store.id);
+     // Every list is read page by page and verified against the server's exact row count; prices come from the
+     // variant_active_prices read model (see lib/coreReadModels.mjs). A partial list throws instead of rendering.
+     const catalog=await loadCatalog(supabase);
+     setOutlets([catalog.store]);setVariants(catalog.variants);setPrices(catalog.prices);
+     setOutletId(catalog.store.id);
    }catch(e){if(!quiet){setOutlets([]);setOutletId('');setSession(null);}setError(e instanceof Error?e.message:'Gagal memuat data BCM.');}
    finally{if(!quiet)setLoading(false);}
  },[user,outletId]);
@@ -107,30 +92,10 @@ export default function App(){
    if(!supabase||!user||!outletId)return;
    if(!quiet)setLoading(true);
    try{
-     const [balanceRes,sessionRes,saleRes]=await Promise.all([
-       supabase.from('sellable_inventory_balances').select('variant_id,outlet_id,available_qty').eq('outlet_id',outletId),
-       supabase.from('cashier_sessions').select('id,outlet_id,cashier_user_id,opening_cash,opened_at,status').eq('outlet_id',outletId).eq('cashier_user_id',user.id).eq('status','open').maybeSingle(),
-       supabase.from('sales').select('id,transaction_number,status,payment_state,amount_due,created_at,paid_at').eq('outlet_id',outletId).order('created_at',{ascending:false}).limit(20)
-     ]);
-     for(const r of [balanceRes,sessionRes,saleRes])if(r.error)throw r.error;
-     const range=jakartaDayRange();
-     const dailySales=await fetchAllRows<any>(supabase.from('sales').select('id,amount_due,status,payment_state,paid_at').eq('outlet_id',outletId).eq('status','paid').eq('payment_state','paid').gte('paid_at',range.start).lt('paid_at',range.end).order('paid_at'));
-     const dailyIds=dailySales.map((row:any)=>row.id);
-     let paymentRows:any[]=[];let lineRows:any[]=[];
-     if(dailyIds.length){
-       const paymentChunks:any[]=[];const lineChunks:any[]=[];
-       for(let i=0;i<dailyIds.length;i+=100){
-         const ids=dailyIds.slice(i,i+100);
-         const [payments,lines]=await Promise.all([
-           fetchAllRows<any>(supabase.from('sale_payments').select('sale_id,tender_type,status,amount').in('sale_id',ids).eq('status','paid').order('created_at')),
-           fetchAllRows<any>(supabase.from('sale_lines').select('sale_id,quantity').in('sale_id',ids).order('created_at'))
-         ]);
-         paymentChunks.push(...payments);lineChunks.push(...lines);
-       }
-       paymentRows=paymentChunks;lineRows=lineChunks;
-     }
-     setBalances((balanceRes.data||[]) as Balance[]);setSession((sessionRes.data||null) as Session|null);setSales((saleRes.data||[]) as SaleRow[]);
-     setDailySummary(summarizeOperationalSales(dailySales,paymentRows,lineRows));setLastSyncAt(new Date());
+     // Today's summary is computed by BCM Core (get_pos_operational_sales_summary); the POS never re-derives it.
+     const state=await loadOutletState(supabase,{outletId,userId:user.id});
+     setBalances(state.balances as Balance[]);setSession(state.session);setSales(state.sales as SaleRow[]);
+     setDailySummary(state.summary);setLastSyncAt(new Date());
    }catch(e){setError(e instanceof Error?e.message:'Gagal memuat data outlet.');}
    finally{if(!quiet)setLoading(false);}
  },[user,outletId]);
@@ -142,7 +107,7 @@ export default function App(){
    return()=>subscription.unsubscribe();
  },[]);
  useEffect(()=>{if(user)void loadBase();else{setContract(null);setOutlets([]);setVariants([]);setPrices([]);setBalances([]);setSession(null);}},[user,loadBase]);
- useEffect(()=>{setDailySummary({transactionCount:0,grossSales:0,unitsSold:0,verifiedTenderTotal:0,paymentTotalsReconciled:true,paymentBreakdown:[]});setLastSyncAt(null);setSales([]);setBalances([]);setSession(null);},[user?.id]);
+ useEffect(()=>{setDailySummary(EMPTY_OPERATIONAL_SUMMARY);setLastSyncAt(null);setSales([]);setBalances([]);setSession(null);},[user?.id]);
  useEffect(()=>{if(user&&outletId)void loadOutlet();},[user,outletId,loadOutlet]);
  useEffect(()=>{const on=()=>setOnline(navigator.onLine);window.addEventListener('online',on);window.addEventListener('offline',on);return()=>{window.removeEventListener('online',on);window.removeEventListener('offline',on);};},[]);
  useEffect(()=>{
@@ -184,7 +149,9 @@ export default function App(){
 
  const activeOutlet=outlets.find(o=>o.id===outletId);
  const syncFresh=Boolean(online&&lastSyncAt&&Date.now()-lastSyncAt.getTime()<25000);
- const priceFor=(variantId:string)=>prices.find(p=>p.variant_id===variantId&&new Date(p.effective_from).getTime()<=Date.now()&&(!p.effective_until||new Date(p.effective_until).getTime()>Date.now()));
+ const priceByVariant=useMemo(()=>new Map(prices.map(p=>[p.variant_id,p] as const)),[prices]);
+ const variantById=useMemo(()=>new Map(variants.map(v=>[v.id,v] as const)),[variants]);
+ const priceFor=(variantId:string)=>priceByVariant.get(variantId);
  const stockFor=(variantId:string)=>Number(balances.find(b=>b.variant_id===variantId&&b.outlet_id===outletId)?.available_qty||0);
  const categories=['Semua',...Array.from(new Set(variants.map(v=>v.category||'Lainnya')))];
  const brandOptions=['Semua Brand',...Array.from(new Set(variants.map(v=>v.brand_name))).sort((a,b)=>a.localeCompare(b,'id'))];
@@ -297,23 +264,43 @@ export default function App(){
          throw new Error(`Uang diterima belum mencukupi. Kekurangan ${money(Math.max(0,amount-(Number(cashReceived)||0)))}.`);
      }
      const lines=cart.map(l=>({variant_id:l.variant.id,quantity:l.quantity,discount_amount:0,discount_approval_id:null}));
-     const receiptLines=cart.map(l=>({name:l.variant.product_name,variant:l.variant.variant_name,brand:l.variant.brand_name,quantity:l.quantity,unitPrice:Number(priceFor(l.variant.id)?.selling_price)||0,lineTotal:(Number(priceFor(l.variant.id)?.selling_price)||0)*l.quantity}));
-     let saleId=pendingSaleId;
-     let transactionNumber=pendingTransactionNumber;
-     if(!saleId){
-       persistAttempt({cart,receiptLines,total,tender,cashReceived,providerReference,evidencePath:uploadedEvidencePath});
-       const draft=await createDraft(supabase,{outletId,sessionId:session.id,clientTransactionId,idempotencyKey:draftKey,lines});
-       saleId=draft.sale_id;transactionNumber=draft.transaction_number;setPendingSaleId(saleId);setPendingTransactionNumber(transactionNumber);setPendingTotal(total);setPendingReceiptLines(receiptLines);
-       persistAttempt({saleId,transactionNumber,total,receiptLines,cart,tender,cashReceived,providerReference,evidencePath:uploadedEvidencePath});
+     // Provisional lines from the terminal's own prices: only used to persist the attempt before the draft exists.
+     // The receipt itself is always built from the server's sale_lines (see decideSalePayment below).
+     const provisionalLines=cart.map(l=>({name:l.variant.product_name,variant:l.variant.variant_name,brand:l.variant.brand_name,quantity:l.quantity,unitPrice:Number(priceFor(l.variant.id)?.selling_price)||0,lineTotal:(Number(priceFor(l.variant.id)?.selling_price)||0)*l.quantity}));
+     // SERVER AUTHORITY: BCM Core prices the draft from ITS current prices, so its amount_due can differ from the total
+     // this terminal quoted (a price changed in BCM Management after the catalogue was loaded). Never record a payment
+     // for a stale total: a smaller payment leaves a sale that can neither be finalized nor cancelled and that blocks
+     // closing the shift; a larger one is refused. prepareSaleForPayment reads what the server holds and decides; the
+     // payment amount can only come from its "pay" verdict (see lib/checkoutFlow.mjs).
+     const {saleId,transactionNumber,verdict}=await prepareSaleForPayment({
+       client:supabase,api:bcmApi,outletId,sessionId:session.id,lines,keys:{clientTransactionId,draftKey},
+       pendingSale:pendingSaleId?{saleId:pendingSaleId,transactionNumber:pendingTransactionNumber}:null,
+       expectedAmount:amount,cartVariantIds:cart.map(l=>l.variant.id),variantById,
+       onBeforeDraft:()=>persistAttempt({cart,receiptLines:provisionalLines,total:amount,tender,cashReceived,providerReference,evidencePath:uploadedEvidencePath}),
+       onDraftCreated:({saleId:newSaleId,transactionNumber:newNumber})=>{setPendingSaleId(newSaleId);setPendingTransactionNumber(newNumber);setPendingTotal(amount);setPendingReceiptLines(provisionalLines);persistAttempt({saleId:newSaleId,transactionNumber:newNumber,total:amount,receiptLines:provisionalLines,cart,tender,cashReceived,providerReference,evidencePath:uploadedEvidencePath});},
+     });
+     if(verdict.decision==='cancelled'){
+       clearTransaction();
+       setNotice(`Transaksi ${transactionNumber||''} sudah dibatalkan di BCM. Keranjang dikosongkan; buat transaksi baru bila pelanggan masih ingin membeli.`);
+       await loadOutlet();return;
      }
+     if(verdict.decision==='blocked')throw new Error(verdict.reason);
+     if(verdict.decision==='price_changed'){
+       // Record NOTHING. Keep the same draft (same idempotency keys), show the server's total and lines.
+       setPendingTotal(verdict.server);setPendingReceiptLines(verdict.lines);
+       persistAttempt({saleId,transactionNumber:transactionNumber??undefined,total:verdict.server,receiptLines:verdict.lines});
+       setNotice(`Harga berubah di BCM Core. Total yang benar ${money(verdict.server)} (semula ${money(amount)}). Belum ada pembayaran yang dicatat. Sampaikan ke pelanggan, lalu ${isCash?'terima uang sesuai total baru dan tekan bayar lagi':'ulangi pembayaran sesuai total baru'}.`);
+       void loadBase(true);return;
+     }
+     const receiptLines=verdict.lines;
+     setPendingTotal(verdict.amount);setPendingReceiptLines(receiptLines);
      let evidencePath=uploadedEvidencePath;
      if(!isCash&&paymentEvidence&&!evidencePath){evidencePath=await uploadPaymentEvidence(paymentEvidence,saleId);setUploadedEvidencePath(evidencePath);}
-     persistAttempt({saleId,transactionNumber,total:amount,receiptLines:pendingReceiptLines.length?pendingReceiptLines:receiptLines,evidencePath});
-     await recordPayment(supabase,{saleId,tender,amount,status:isCash?'paid':'unknown',idempotencyKey:paymentKey,providerReference:normalizeProviderReference(providerReference),evidencePath:evidencePath||null,verificationSource:isCash?'cashier_recorded':null});
+     persistAttempt({saleId,transactionNumber:transactionNumber??undefined,total:verdict.amount,receiptLines,evidencePath});
+     await takePayment({client:supabase,api:bcmApi,saleId,tender,verdict,paymentKey,providerReference:normalizeProviderReference(providerReference),evidencePath:evidencePath||null});
      if(isCash){
-       await finalizeSale(supabase,saleId);
-       const change=Number(cashReceived)-amount;
-       setReceipt({saleId,transactionNumber:transactionNumber||'BCM-'+saleId.slice(0,8).toUpperCase(),outletName:activeOutlet?.name||'BCM Outlet',cashier:user?.email||'Kasir',createdAt:new Date().toISOString(),lines:pendingReceiptLines.length?pendingReceiptLines:receiptLines,total:amount,tender:'Tunai',cashReceived:Number(cashReceived),change,printCount:0});
+       const change=Number(cashReceived)-verdict.amount;
+       setReceipt({saleId,transactionNumber:transactionNumber||'BCM-'+saleId.slice(0,8).toUpperCase(),outletName:activeOutlet?.name||'BCM Outlet',cashier:user?.email||'Kasir',createdAt:new Date().toISOString(),lines:receiptLines,total:verdict.amount,tender:'Tunai',cashReceived:Number(cashReceived),change,printCount:0});
        setNotice(`Transaksi berhasil dan dikonfirmasi PAID oleh BCM. Kembalian ${money(change)}. Struk siap dicetak.`);
      }else{
        setNotice(`Pembayaran ${tender.toUpperCase()} tercatat sebagai BELUM TERVERIFIKASI. Bukti${evidencePath?' berhasil diunggah':' belum dilampirkan'}; tim berwenang harus mencocokkan dengan mutasi bank/merchant/EDC di BCM pusat sebelum transaksi dinyatakan lunas.`);
@@ -338,7 +325,7 @@ export default function App(){
    {outlets.length>0&&<section className="daily-ops" aria-label="Ringkasan operasional hari ini"><div className="daily-ops-head"><div><span>RINGKASAN OPERASIONAL</span><h2>Penjualan hari ini</h2></div><div className="sync-meta"><span className={syncFresh?'sync-dot':'sync-dot stale'}/>{syncFresh?'Data terkini':lastSyncAt?`Terakhir ${lastSyncAt.toLocaleTimeString('id-ID',{timeZone:'Asia/Jakarta',hour:'2-digit',minute:'2-digit'})}`:'Menunggu sinkronisasi'}</div></div><div className="daily-ops-grid"><article><small>Penjualan terbayar</small><strong>{money(dailySummary.grossSales)}</strong></article><article><small>Transaksi selesai</small><strong>{dailySummary.transactionCount.toLocaleString('id-ID')}</strong></article><article><small>Unit terjual</small><strong>{dailySummary.unitsSold.toLocaleString('id-ID')}</strong></article></div>{!dailySummary.paymentTotalsReconciled&&<div className="alert" role="alert"><AlertTriangle size={16}/> Total pembayaran terverifikasi tidak cocok dengan total transaksi selesai. Hentikan rekonsiliasi mandiri dan minta pemeriksaan BCM Management.</div>}<div className="tender-summary"><span>Pembayaran terverifikasi</span>{dailySummary.paymentBreakdown.length?dailySummary.paymentBreakdown.map(item=><b key={item.tender}>{item.label} <strong>{money(item.amount)}</strong></b>):<small>Belum ada pembayaran terverifikasi hari ini.</small>}</div><p>Angka berasal dari ledger transaksi, pembayaran, dan item BCM Core; cakupannya mengikuti izin akun. Laba, margin, settlement, dan jurnal hanya dikelola di BCM Management.</p></section>}
    {!outlets.length?<div className="emptyblock">Toko tunggal BCM belum aktif atau akun kasir belum memiliki akses. Periksa konfigurasi toko dan izin di BCM Core.</div>:!session?<section className="shiftstart"><div className="shifticon"><Banknote size={25}/></div><div><h2>Shift belum dibuka</h2><p>Buka shift kasir terlebih dahulu untuk memulai transaksi di outlet ini.</p></div><form onSubmit={openShift}><label>Kas awal (Rp)</label><input inputMode="numeric" required value={openingCash} onChange={e=>setOpeningCash(e.target.value.replace(/[^0-9]/g,''))} placeholder="0"/><button className="primary" disabled={busy||!online}>{busy?'Memproses…':'Buka shift'}</button></form></section>:<div className="layout">
     <section className="catalog">
-     <div className="catalogtop"><div><h2>Pilih produk</h2><small>Harga dan stok mengikuti data BCM pusat.</small></div><button className="refresh" onClick={()=>void loadBase().then(loadOutlet)} disabled={loading}><RefreshCw size={15}/> Refresh</button></div>
+     <div className="catalogtop"><div><h2>Pilih produk</h2><small>Harga dan stok mengikuti data BCM pusat.</small></div><button className="refresh" onClick={()=>void loadBase().then(()=>loadOutlet())} disabled={loading}><RefreshCw size={15}/> Refresh</button></div>
      <div className="search"><Search size={18}/><input value={search} onChange={e=>setSearch(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'){const found=variants.find(v=>v.barcode===search||v.sku.toLowerCase()===search.toLowerCase());if(found)add(found);}}} placeholder="Cari nama, SKU, barcode…"/><Barcode size={19}/></div>
      <div className="brand-filter"><label htmlFor="brand-filter-select">Tampilkan Brand</label><select id="brand-filter-select" value={selectedBrand} onChange={e=>setSelectedBrand(e.target.value)} disabled={hasPendingAttempt}>{brandOptions.map(b=><option key={b} value={b}>{b}</option>)}</select></div>
      <div className="filters">{categories.map(c=><button key={c} className={category===c?'filter active':'filter'} onClick={()=>setCategory(c)}>{c}</button>)}</div>

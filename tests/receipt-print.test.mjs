@@ -5,11 +5,15 @@ import { readFile } from 'node:fs/promises';
 const app = await readFile(new URL('../src/App.tsx', import.meta.url), 'utf8');
 const css = await readFile(new URL('../src/styles.css', import.meta.url), 'utf8');
 const readme = await readFile(new URL('../README.md', import.meta.url), 'utf8');
+const checkoutFlow = await readFile(new URL('../src/lib/checkoutFlow.mjs', import.meta.url), 'utf8');
 
 test('paid cash receipt uses BCM Core receipt audit RPC before printing', () => {
   assert.match(app, /record_sale_receipt_print/);
   assert.match(app, /window\.print\(\)/);
-  assert.match(app, /await finalizeSale\(supabase,saleId\)/);
+  // cash is finalized (confirmed PAID by BCM Core) inside takePayment before the receipt is shown
+  assert.match(app, /await takePayment\(\{client:supabase,api:bcmApi,saleId,tender,verdict,/);
+  assert.match(checkoutFlow, /await api\.finalizeSale\(client, saleId\)/);
+  assert.ok(app.indexOf('await takePayment(') < app.indexOf('setReceipt({saleId'), 'the receipt is only built after the payment was taken and finalized');
   assert.match(app, /Struk siap dicetak/);
 });
 

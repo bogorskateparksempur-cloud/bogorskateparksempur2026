@@ -1,4 +1,5 @@
 export type OperationalSalesSummary = {
+  businessDate: string | null;
   transactionCount: number;
   grossSales: number;
   unitsSold: number;
@@ -6,9 +7,9 @@ export type OperationalSalesSummary = {
   paymentTotalsReconciled: boolean;
   paymentBreakdown: Array<{ tender: string; label: string; amount: number }>;
 };
-export function jakartaDayRange(now?: Date): { start: string; end: string };
-export function summarizeOperationalSales(
-  sales?: Array<{ id: string; amount_due?: number | string; status: string; payment_state: string }>,
-  payments?: Array<{ sale_id: string; tender_type: string; status: string; amount: number | string }>,
-  lines?: Array<{ sale_id: string; quantity: number | string }>,
-): OperationalSalesSummary;
+export class SummaryContractError extends Error {
+  code: 'BCM_SUMMARY_INVALID';
+  constructor(message: string);
+}
+export function parseOperationalSalesSummary(payload: unknown): OperationalSalesSummary;
+export const EMPTY_OPERATIONAL_SUMMARY: Readonly<OperationalSalesSummary>;
