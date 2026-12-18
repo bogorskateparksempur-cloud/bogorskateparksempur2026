@@ -19,9 +19,60 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22.16.0
-      - name: Install dependencies
-        run: npm install --no-audit --no-fund
+      - name: Install dependencies (exactly as locked)
+        run: npm ci --no-audit --no-fund
       - name: Run POS source tests
         run: npm test
       - name: TypeScript and production build
         run: npm run build
+
+  # Runs the REAL POS modules against the REAL BCM Core schema on PostgreSQL 17 (the major version hosted Supabase runs).
+  # BCM Core owns the schema, so this job checks out the Core repository next to the POS and replays its migrations into a
+  # throw-away database. See tests/integration/README.md.
+  #
+  # Which Core revision to test against: the repository variable BCM_CORE_REF (Settings > Secrets and variables >
+  # Actions > Variables). It defaults to `main`; POS 0.18.2 needs a Core that contains migration 028 (schema revision 26).
+  # If the Core repository is private, add a read-only token as the secret BCM_CORE_READ_TOKEN.
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      BCM_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+      BCM_CORE_REPO_PATH: ${{ github.workspace }}/bogorskatepark-sempur
+    steps:
+      - name: Checkout POS
+        uses: actions/checkout@v4
+        with:
+          path: bcm-pos
+      - name: Checkout BCM Core (schema owner)
+        uses: actions/checkout@v4
+        with:
+          repository: bogorskateparksempur-cloud/bogorskatepark-sempur
+          ref: ${{ vars.BCM_CORE_REF || 'main' }}
+          token: ${{ secrets.BCM_CORE_READ_TOKEN || github.token }}
+          path: bogorskatepark-sempur
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.16.0
+      - name: Install BCM Core test dependencies
+        working-directory: bogorskatepark-sempur
+        run: npm install --no-audit --no-fund
+      - name: Install POS dependencies (exactly as locked)
+        working-directory: bcm-pos
+        run: npm ci --no-audit --no-fund
+      - name: POS <-> Core integration tests
+        working-directory: bcm-pos
+        run: npm run test:integration

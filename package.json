@@ -1,7 +1,7 @@
 {
   "name": "bcm-pos",
   "private": true,
-  "version": "0.18.1",
+  "version": "0.18.2",
   "type": "module",
   "engines": {
     "node": ">=20.19.0",
@@ -13,7 +13,8 @@
     "typecheck": "tsc -b --pretty false",
     "test": "node --test tests/*.test.mjs",
     "preview": "vite preview --host 0.0.0.0",
-    "printer:bridge": "node printer-bridge/server.mjs"
+    "printer:bridge": "node printer-bridge/server.mjs",
+    "test:integration": "node scripts/run-integration-tests.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "2.90.1",
