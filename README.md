@@ -1,4 +1,9 @@
-# BCM POS — Integrated cashier client (v0.18.2)
+# BCM POS — Integrated cashier client (v0.18.3)
+
+### v0.18.3 — terminal sign-out is local
+
+- Signing out of the terminal ends only this terminal's session (`signOut({ scope: 'local' })`). The default global scope would also revoke the same user's session in BCM Core, because both applications share one Supabase Auth project. A failed sign-out is shown to the cashier instead of being ignored; sign-out is still refused while a BCM transaction is pending.
+- Works with BCM Core v0.7.23 and v0.7.24 (no contract change). CI also runs the integration suite with hosted-like default privileges. See `docs/CHANGELOG-v0.18.3.md` and `docs/TEST-RESULTS-v0.18.3.md`.
 
 ### v0.18.2 — server-authoritative checkout, complete reads, Core-computed day summary
 

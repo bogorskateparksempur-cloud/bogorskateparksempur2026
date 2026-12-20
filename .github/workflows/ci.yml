@@ -69,10 +69,20 @@ jobs:
           node-version: 22.16.0
       - name: Install BCM Core test dependencies
         working-directory: bogorskatepark-sempur
-        run: npm install --no-audit --no-fund
+        # Core commits package-lock.json from v0.7.24 (exact, reproducible install); older Core revisions have none.
+        run: |
+          if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
       - name: Install POS dependencies (exactly as locked)
         working-directory: bcm-pos
         run: npm ci --no-audit --no-fund
       - name: POS <-> Core integration tests
         working-directory: bcm-pos
+        run: npm run test:integration
+      # The hosted project's API roles hold least privilege (no DELETE/TRUNCATE, nothing for anon). Core >= 0.7.24 can replay
+      # its migrations with hosted-like default privileges; this step proves the POS needs nothing more than that. On an
+      # older Core the variable is ignored and the step repeats the run above.
+      - name: POS <-> Core integration tests (hosted-like default privileges)
+        working-directory: bcm-pos
+        env:
+          BCM_TEST_DEFAULT_PRIVILEGES: hosted
         run: npm run test:integration
